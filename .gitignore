@@ -4,3 +4,4 @@ best_model.pth
 last_epoch_model.pth
 processed_dataset/
 generated_trajectories/
+Finetuned Model/
