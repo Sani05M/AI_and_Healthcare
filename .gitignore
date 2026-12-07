@@ -10,7 +10,7 @@ __pycache__/
 *.pyo
 *.egg-info/
 .pytest_cache/
-outputs/
-data/
+/outputs/
+/data/
 *.pt
 *.safetensors
