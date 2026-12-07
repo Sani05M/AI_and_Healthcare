@@ -1,0 +1,44 @@
+project:
+  name: "secure-federated-cxr-teacher-student"
+  seed: 42
+
+data:
+  hf_dataset_name: "MLforHealthcare/mimic-cxr"
+  processed_dir: "processed_dataset"
+  manifests_dir: "data/manifests"
+  partitions_dir: "data/partitions"
+  num_clients: 3
+  splits:
+    - "train"
+    - "validation"
+    - "test"
+  require_patient_id: true
+
+models:
+  student:
+    model_name: "Qwen/Qwen2.5-VL-3B-Instruct"
+    load_in_4bit: true
+    bnb_4bit_quant_type: "nf4"
+    bnb_4bit_compute_dtype: "float16"
+    bnb_4bit_use_double_quant: true
+    lora:
+      r: 16
+      lora_alpha: 32
+      lora_dropout: 0.05
+      bias: "none"
+      task_type: "CAUSAL_LM"
+      target_modules:
+        - "q_proj"
+        - "k_proj"
+        - "v_proj"
+        - "o_proj"
+        - "gate_proj"
+        - "up_proj"
+        - "down_proj"
+  teacher:
+    model_name: "Qwen/Qwen2.5-7B-Instruct"
+    load_in_4bit: true
+    bnb_4bit_quant_type: "nf4"
+    bnb_4bit_compute_dtype: "float16"
+    bnb_4bit_use_double_quant: true
+    frozen: true

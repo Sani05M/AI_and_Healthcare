@@ -1,0 +1,14 @@
+simulation:
+  experiment_id: "fl_3client_iid_secagg"
+  partition_mode: "iid_patient_disjoint"
+  num_clients: 3
+  num_rounds: 3
+  local_samples_per_round: 32
+  seed: 42
+  sequential_client_execution: true  # Safe for single-GPU 44GB L40S
+  secagg_enabled: true
+  secagg_config: "configs/secaggplus.yaml"
+  model_config: "configs/model.yaml"
+  training_config: "configs/training.yaml"
+  partitions_dir: "data/partitions"
+  output_dir: "outputs/federated_iid"

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "federated-cxr-teacher-student"
+version = "0.1.0"
+description = "Secure Federated Teacher-Student Framework for Privacy-Preserving Chest X-ray Report Generation"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4",
+    "transformers>=5.0",
+    "peft>=0.19",
+    "bitsandbytes>=0.45",
+    "datasets>=4.0",
+    "accelerate>=1.4",
+    "pillow>=10.0",
+    "pandas>=2.0",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+federated = [
+    "flwr>=1.20,<2.0",
+]
+eval = [
+    "evaluate>=0.4",
+    "nltk>=3.8",
+    "rouge-score>=0.1.2",
+    "bert-score>=0.3.13",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]

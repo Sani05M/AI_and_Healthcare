@@ -1,0 +1,19 @@
+secaggplus:
+  enabled: true
+  num_clients: 3
+  num_shares: 3
+  reconstruction_threshold: 2
+  max_weight: 10000.0
+  clipping_range: 8.0
+  quantization_range: 4194304
+  modulus_range: 4294967296
+  timeout: 60.0
+  min_participation: 2
+
+# Security and dropout notes:
+# - With num_clients=3, num_shares=3, reconstruction_threshold=2:
+#   - Tolerates at most 1 client dropout per round (2 surviving >= threshold 2).
+#   - If 2 clients drop out (1 surviving < threshold 2), the round aborts safely.
+# - SecAgg+ protects individual plaintext updates from the coordinator under
+#   semi-honest / threshold assumptions; it does NOT provide Differential Privacy
+#   or prevent global model memorization.

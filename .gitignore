@@ -5,3 +5,12 @@ last_epoch_model.pth
 processed_dataset/
 generated_trajectories/
 Finetuned Model/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+outputs/
+data/
+*.pt
+*.safetensors

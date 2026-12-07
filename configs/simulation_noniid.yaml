@@ -1,0 +1,19 @@
+simulation:
+  experiment_id: "fl_3client_noniid_secagg"
+  partition_mode: "noniid_patient_disjoint"
+  num_clients: 3
+  num_rounds: 3
+  # Non-IID client sample budgets / skewed finding distributions (simulated clients, not real hospitals)
+  client_sample_ratios:
+    client_1: 0.50
+    client_2: 0.30
+    client_3: 0.20
+  local_samples_per_round: 32
+  seed: 42
+  sequential_client_execution: true
+  secagg_enabled: true
+  secagg_config: "configs/secaggplus.yaml"
+  model_config: "configs/model.yaml"
+  training_config: "configs/training.yaml"
+  partitions_dir: "data/partitions_noniid"
+  output_dir: "outputs/federated_noniid"
