@@ -1,0 +1,380 @@
+diff --git a/scripts/apply_sft_recovery_patch.py b/scripts/apply_sft_recovery_patch.py
+new file mode 100644
+index 0000000..0000000
+--- /dev/null
++++ b/scripts/apply_sft_recovery_patch.py
+@@ -0,0 +1,374 @@
++#!/usr/bin/env python3
++"""Create an isolated SFT-only recovery run for the CXR federated project.
++
++This installer preserves the original 2K run and creates new configs, runner,
++launcher and matched evaluation scripts. It makes only one in-place source
++change: gate periodic Teacher generation on lambda_feedback > 0.
++"""
++from __future__ import annotations
++
++import re
++import shutil
++from pathlib import Path
++
++import yaml
++
++ROOT = Path(__file__).resolve().parents[1]
++
++
++def require(path: Path) -> str:
++    if not path.is_file():
++        raise FileNotFoundError(f"Required project file is missing: {path.relative_to(ROOT)}")
++    return path.read_text(encoding="utf-8")
++
++
++def backup_once(path: Path, suffix: str = ".pre_sft_recovery.bak") -> None:
++    backup = path.with_name(path.name + suffix)
++    if not backup.exists():
++        shutil.copy2(path, backup)
++
++
++def write_new(path: Path, content: str) -> None:
++    if path.exists():
++        raise FileExistsError(
++            f"Refusing to overwrite existing recovery file: {path.relative_to(ROOT)}. "
++            "Move it aside or inspect it before applying again."
++        )
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(content, encoding="utf-8")
++
++
++def patch_teacher_gate(text: str) -> str:
++    if "float(self.cfg.lambda_feedback) > 0.0" in text:
++        return text
++
++    # The current project uses sample_number in the periodic-feedback gate.
++    # Support the older idx variable as well, but require exactly one match.
++    patterns = [
++        ("sample_number", re.compile(r"sample_number\s*%\s*feedback_frequency\s*==\s*0")),
++        ("idx", re.compile(r"idx\s*%\s*feedback_frequency\s*==\s*0")),
++    ]
++    hits = [(name, pattern, list(pattern.finditer(text))) for name, pattern in patterns]
++    hits = [(name, pattern, found) for name, pattern, found in hits if found]
++    total = sum(len(found) for _, _, found in hits)
++    if total != 1:
++        raise RuntimeError(
++            "Could not safely locate exactly one periodic Teacher-feedback condition in "
++            "src/training/local_trainer.py. No files have been changed. "
++            f"Found {total} matching conditions. Inspect the run_teacher_feedback/use_teacher_feedback gate."
++        )
++
++    _, pattern, found = hits[0]
++    match = found[0]
++    replacement = (
++        "float(self.cfg.lambda_feedback) > 0.0 and " + match.group(0)
++    )
++    return text[:match.start()] + replacement + text[match.end():]
++
++
++def main() -> None:
++    required = [
++        ROOT / "src/training/local_trainer.py",
++        ROOT / "src/training/teacher_feedback.py",
++        ROOT / "src/models/student.py",
++        ROOT / "scripts/run_image_level_federated_2000.py",
++        ROOT / "start_federated_2000.sh",
++        ROOT / "scripts/evaluate_base_50.py",
++        ROOT / "scripts/evaluate_global_50.py",
++        ROOT / "configs/model.yaml",
++        ROOT / "configs/training.yaml",
++    ]
++    contents = {p: require(p) for p in required}
++
++    # Confirm the Student loader starts from the base checkpoint and does not
++    # silently load a previously trained PEFT adapter.
++    student_source = contents[ROOT / "src/models/student.py"]
++    load_fn = student_source.split("def load_student_model", 1)
++    if len(load_fn) != 2:
++        raise RuntimeError("Cannot locate load_student_model; refusing to create a recovery run.")
++    load_body = load_fn[1].split("\ndef ", 1)[0]
++    if "PeftModel.from_pretrained" in load_body or "load_adapter(" in load_body:
++        raise RuntimeError(
++            "load_student_model appears to load a saved adapter. Refusing to create a recovery "
++            "runner until it is confirmed to initialise a fresh adapter from the base model."
++        )
++
++    # Current Teacher-feedback implementation must safely treat an empty
++    # candidate list as an SFT-only step.
++    teacher_fb = contents[ROOT / "src/training/teacher_feedback.py"]
++    if "informative_teacher" not in teacher_fb or "no_reliable_teacher_preference" not in teacher_fb:
++        raise RuntimeError(
++            "The Teacher-feedback module does not contain the verified SFT-only fallback "
++            "for empty/uninformative candidates. Refusing to set lambda_feedback=0."
++        )
++
++    # 1) Gate candidate generation entirely off whenever lambda_feedback=0.
++    trainer_path = ROOT / "src/training/local_trainer.py"
++    trainer_new = patch_teacher_gate(contents[trainer_path])
++    compile(trainer_new, str(trainer_path), "exec")
++
++    # 2) Recovery model config: fresh, lower-capacity QLoRA adapter on the
++    # original Qwen base; the existing global adapter is never referenced.
++    model_cfg = yaml.safe_load(contents[ROOT / "configs/model.yaml"]) or {}
++    student_cfg = model_cfg.setdefault("student", {})
++    student_cfg["model_name"] = "Qwen/Qwen2.5-VL-3B-Instruct"
++    student_cfg["load_in_4bit"] = True
++    student_cfg["bnb_4bit_quant_type"] = "nf4"
++    student_cfg["bnb_4bit_compute_dtype"] = "float16"
++    student_cfg["bnb_4bit_use_double_quant"] = True
++    student_cfg["torch_dtype"] = "float16"
++    lora = student_cfg.setdefault("lora", {})
++    lora.update({"r": 8, "lora_alpha": 16, "lora_dropout": 0.05})
++    model_cfg_text = yaml.safe_dump(model_cfg, sort_keys=False, allow_unicode=True)
++
++    # 3) Conservative SFT-only config. No text-only Teacher loss is applied.
++    train_cfg = yaml.safe_load(contents[ROOT / "configs/training.yaml"]) or {}
++    training = train_cfg.setdefault("training", {})
++    training.update({
++        "seed": 42,
++        "learning_rate": 5.0e-6,
++        "weight_decay": 0.01,
++        "max_grad_norm": 1.0,
++        "gradient_accumulation_steps": 1,
++        "num_epochs": 1,
++        "max_steps": 667,
++        "warmup_ratio": 0.03,
++        "max_length": 1536,
++        "batch_size": 1,
++        "use_gradient_checkpointing": True,
++        "save_every_steps": 50,
++        "eval_every_steps": 50,
++        "teacher_feedback_frequency": 10,
++        "output_dir": "outputs/recovery_sft_only_2000",
++    })
++    generation = train_cfg.setdefault("generation", {})
++    generation.update({
++        "num_trajectories": 2,
++        "temperature": 0.8,
++        "top_p": 0.9,
++        "max_new_tokens": 128,
++        "do_sample": True,
++    })
++    feedback = train_cfg.setdefault("feedback", {})
++    feedback.update({
++        "lambda_feedback": 0.0,
++        "teacher_temperature": 1.0,
++        "student_temperature": 1.0,
++        "length_normalize": True,
++        "rubric_version": "sft_only_recovery_v1",
++    })
++    train_cfg["prompt"] = (
++        "Write a concise chest radiograph report using only evidence visible in the supplied image.\n"
++        "Describe lung, pleural, cardiac and mediastinal findings only when assessable.\n"
++        "Do not assume that a tube, line, catheter or other device is present. Mention a device only if it is clearly visible.\n"
++        "Do not guess a device type, anatomical position or tip location.\n"
++        "Do not invent abnormalities, history or prior comparisons. Preserve uncertainty when findings are unclear.\n"
++        "Use the reference dataset's concise clinical reporting style, with Findings followed by Impression."
++    )
++    train_cfg_text = yaml.safe_dump(train_cfg, sort_keys=False, allow_unicode=True)
++
++    # 4) Create isolated runner by cloning the already-proven 2K federated
++    # runner, keeping the same verified partitions and client sample counts.
++    runner_src = contents[ROOT / "scripts/run_image_level_federated_2000.py"]
++    runner = runner_src
++    runner = runner.replace('configs/model.yaml', 'configs/model_sft_recovery.yaml')
++    runner = runner.replace('configs/training.yaml', 'configs/training_sft_recovery.yaml')
++    runner = runner.replace('image_level_federated_2000', 'image_level_federated_sft_recovery_2000')
++    counts_pattern = re.compile(r"COUNTS\s*=\s*\{[^}]*\}", re.S)
++    runner, count = counts_pattern.subn(
++        'COUNTS = {"client_1": 667, "client_2": 667, "client_3": 666}',
++        runner,
++        count=1,
++    )
++    if count != 1:
++        raise RuntimeError("Could not locate the 2K runner COUNTS dictionary.")
++    if 'TrainingConfig.from_yaml(ROOT / "configs/training_sft_recovery.yaml")' not in runner:
++        raise RuntimeError("Recovery training config was not wired into the cloned runner.")
++    if 'StudentConfig.from_yaml(ROOT / "configs/model_sft_recovery.yaml")' not in runner:
++        raise RuntimeError("Recovery model config was not wired into the cloned runner.")
++    if "load_lora_state_dict" in runner:
++        raise RuntimeError("The copied training runner unexpectedly loads an existing adapter.")
++    compile(runner, "run_image_level_federated_sft_recovery_2000.py", "exec")
++
++    # 5) Clone the known launcher, giving this run its own Slurm name/logs.
++    launcher = contents[ROOT / "start_federated_2000.sh"]
++    launcher = launcher.replace(
++        "run_image_level_federated_2000.py",
++        "run_image_level_federated_sft_recovery_2000.py",
++    )
++    launcher = launcher.replace("cxr-fl-2000", "cxr-fl-sft-recovery-2000")
++    launcher = launcher.replace("federated_2000", "federated_sft_recovery_2000")
++    if "run_image_level_federated_sft_recovery_2000.py" not in launcher:
++        raise RuntimeError("Failed to update recovery launcher entrypoint.")
++
++    # 6) Matched evaluation copies: base and recovery global model use the
++    # same deterministic seed and same recovery prompt/config.
++    base_eval = contents[ROOT / "scripts/evaluate_base_50.py"]
++    base_eval = base_eval.replace('configs/training.yaml', 'configs/training_sft_recovery.yaml')
++    base_out_patterns = [
++        (r'f"evaluation_base_50_\{datetime\.now\(\):%Y%m%d_%H%M%S\}"',
++         'f"evaluation_base_sft_recovery_50_{datetime.now():%Y%m%d_%H%M%S}"'),
++        (r'f"evaluation_base_50_\{run_id\}"',
++         'f"evaluation_base_sft_recovery_50_{run_id}"'),
++    ]
++    base_out_count = 0
++    for pattern, replacement in base_out_patterns:
++        base_eval, changed = re.subn(pattern, lambda _m: replacement, base_eval, count=1)
++        base_out_count += changed
++    if base_out_count != 1:
++        raise RuntimeError("Could not isolate the recovery baseline evaluation output folder.")
++    if 'selected_validation_manifest.csv' not in base_eval:
++        raise RuntimeError("Base evaluation script no longer uses the saved selected validation manifest.")
++    if 'GLOBAL_EVAL' not in base_eval:
++        raise RuntimeError("Cannot identify the baseline evaluation manifest source.")
++
++    global_eval = contents[ROOT / "scripts/evaluate_global_50.py"]
++    # Replace the hard-coded run location with discovery of the newest isolated
++    # recovery run. Only the new prefix can be selected.
++    global_run_pattern = re.compile(
++        r"GLOBAL_RUN\s*=\s*\(\s*ROOT\s*/\s*\"outputs/[^\"]+\"\s*\)",
++        re.S,
++    )
++    global_run_replacement = (
++        'RECOVERY_RUNS = sorted(\n'
++        '    ROOT.glob("outputs/image_level_federated_sft_recovery_2000_*"),\n'
++        '    key=lambda p: p.stat().st_mtime,\n'
++        ')\n'
++        'if not RECOVERY_RUNS:\n'
++        '    raise FileNotFoundError("No SFT recovery run found. Train the recovery model first.")\n'
++        'GLOBAL_RUN = RECOVERY_RUNS[-1]'
++    )
++    global_eval, global_count = global_run_pattern.subn(global_run_replacement, global_eval, count=1)
++    if global_count != 1:
++        raise RuntimeError("Could not safely replace GLOBAL_RUN in global evaluation script.")
++    global_eval = global_eval.replace('configs/training.yaml', 'configs/training_sft_recovery.yaml')
++    if 'f"evaluation_global_50_{run_id}"' not in global_eval:
++        raise RuntimeError("Could not locate global evaluation output folder for recovery isolation.")
++    global_eval = global_eval.replace(
++        'f"evaluation_global_50_{run_id}"',
++        'f"evaluation_global_sft_recovery_50_{run_id}"',
++        1,
++    )
++    compile(base_eval, "evaluate_base_sft_recovery_50.py", "exec")
++    compile(global_eval, "evaluate_global_sft_recovery_50.py", "exec")
++
++    compare_script = r'''#!/usr/bin/env python3
++"""Compare the newest matched base/recovery 50-image evaluation runs."""
++from __future__ import annotations
++import csv
++import json
++import re
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++PATTERNS = {
++    "intubation": r"\b(intubat\w*|endotracheal|ett)\b",
++    "double_lumen": r"double[- ]lumen",
++    "nasogastric": r"\b(nasogastric|enteric tube|ng tube)\b",
++    "atelectasis": r"\batelecta\w*",
++    "effusion": r"\beffusion\w*",
++    "edema": r"\b(edema|oedema)\b",
++    "opacity": r"\b(opacit\w*|infiltrat\w*|consolidat\w*)\b",
++    "cardiomegaly": r"\b(cardiomegaly|cardiac enlargement)\b",
++}
++
++def latest(prefix: str) -> Path:
++    candidates = [p for p in (ROOT / "outputs").glob(prefix + "*")
++                  if (p / "predictions.jsonl").is_file() and (p / "metrics.json").is_file()]
++    if not candidates:
++        raise FileNotFoundError(f"No completed evaluation found for {prefix}*")
++    return max(candidates, key=lambda p: p.stat().st_mtime)
++
++def load(path: Path) -> dict[str, dict]:
++    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
++    out = {}
++    for row in rows:
++        sid = row["sample_id"]
++        if sid in out:
++            raise ValueError(f"Duplicate sample_id {sid} in {path}")
++        if row.get("error"):
++            raise RuntimeError(f"Generation error for {sid}: {row['error']}")
++        out[sid] = row
++    return out
++
++base_dir = latest("evaluation_base_sft_recovery_50_")
++global_dir = latest("evaluation_global_sft_recovery_50_")
++base = load(base_dir / "predictions.jsonl")
++global_model = load(global_dir / "predictions.jsonl")
++if set(base) != set(global_model):
++    raise RuntimeError("Base and recovery evaluations do not contain identical sample IDs.")
++for sid in base:
++    if base[sid]["reference"].strip() != global_model[sid]["reference"].strip():
++        raise RuntimeError(f"Reference report mismatch for {sid}")
++
++out = ROOT / "outputs/recovery_sft_only_2000_comparison.csv"
++with out.open("w", newline="", encoding="utf-8") as f:
++    writer = csv.DictWriter(f, fieldnames=["sample_id", "reference", "base_prediction", "recovery_prediction"])
++    writer.writeheader()
++    for sid in sorted(base):
++        writer.writerow({"sample_id": sid, "reference": base[sid]["reference"],
++                         "base_prediction": base[sid]["prediction"],
++                         "recovery_prediction": global_model[sid]["prediction"]})
++
++print("BASE EVALUATION:", base_dir)
++print("RECOVERY EVALUATION:", global_dir)
++print("Matched samples:", len(base))
++print("CSV:", out)
++for label, records, run_dir in (("BASE", base, base_dir), ("RECOVERY", global_model, global_dir)):
++    preds = [r["prediction"] for r in records.values()]
++    print(f"\n{label}: unique_reports={len(set(preds))}/{len(preds)}, mean_words={sum(len(x.split()) for x in preds)/len(preds):.1f}")
++    for name, pattern in PATTERNS.items():
++        count = sum(bool(re.search(pattern, pred, flags=re.I)) for pred in preds)
++        print(f"  {name}: {count}/{len(preds)}")
++    metrics = json.loads((run_dir / "metrics.json").read_text(encoding="utf-8"))
++    print("  text_metrics:", metrics.get("text_metrics", metrics))
++print("NOTE: keyword counts are lexical mentions, not clinical accuracy.")
++'''
++    compile(compare_script, "compare_sft_recovery_50.py", "exec")
++
++    # Validate YAML before touching the worktree.
++    yaml.safe_load(model_cfg_text)
++    yaml.safe_load(train_cfg_text)
++
++    # Ensure no destination conflicts before committing any change.
++    destinations = [
++        ROOT / "configs/model_sft_recovery.yaml",
++        ROOT / "configs/training_sft_recovery.yaml",
++        ROOT / "scripts/run_image_level_federated_sft_recovery_2000.py",
++        ROOT / "start_federated_sft_recovery_2000.sh",
++        ROOT / "scripts/evaluate_base_sft_recovery_50.py",
++        ROOT / "scripts/evaluate_global_sft_recovery_50.py",
++        ROOT / "scripts/compare_sft_recovery_50.py",
++    ]
++    for path in destinations:
++        if path.exists():
++            raise FileExistsError(
++                f"Refusing to overwrite {path.relative_to(ROOT)}. Move it aside first if this is an intentional re-apply."
++            )
++
++    # Back up and update the one in-place code file; all other outputs are new.
++    backup_once(trainer_path)
++    trainer_path.write_text(trainer_new, encoding="utf-8")
++    write_new(ROOT / "configs/model_sft_recovery.yaml", model_cfg_text)
++    write_new(ROOT / "configs/training_sft_recovery.yaml", train_cfg_text)
++    write_new(ROOT / "scripts/run_image_level_federated_sft_recovery_2000.py", runner)
++    write_new(ROOT / "scripts/evaluate_base_sft_recovery_50.py", base_eval)
++    write_new(ROOT / "scripts/evaluate_global_sft_recovery_50.py", global_eval)
++    write_new(ROOT / "scripts/compare_sft_recovery_50.py", compare_script)
++    launcher_path = ROOT / "start_federated_sft_recovery_2000.sh"
++    write_new(launcher_path, launcher)
++    launcher_path.chmod(0o755)
++
++    print("SFT-ONLY RECOVERY PATCH APPLIED")
++    print("- Original 2K run/checkpoint untouched")
++    print("- Fresh QLoRA adapter: r=8, alpha=16; no old adapter loaded")
++    print("- Student SFT on all 2,000 image/report pairs")
++    print("- Teacher-feedback generation disabled (lambda_feedback=0)")
++    print("- Learning rate=5e-6; one local epoch; 667/667/666 samples")
++    print("- Created separate recovery runner, launcher, matched evaluation and comparison scripts")
++    print("- Backup created: src/training/local_trainer.py.pre_sft_recovery.bak")
++    print("Next: run the preflight and --dry-run commands in the patch README.")
++
++
++if __name__ == "__main__":
++    main()
